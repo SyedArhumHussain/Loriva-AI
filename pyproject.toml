@@ -1,0 +1,22 @@
+[project]
+name = "voice-agent"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Syed Arhum Hussain", email = "111390421+SyedArhumHussain@users.noreply.github.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "asyncpg>=0.32.0",
+    "livekit-agents[cartesia,deepgram,openai,silero,turn-detector]~=1.9",
+    "livekit-plugins-noise-cancellation~=0.2",
+    "python-dotenv>=1.2.4",
+]
+
+[project.scripts]
+voice-agent = "voice_agent:main"
+
+[build-system]
+requires = ["uv_build>=0.12.20,<0.13.0"]
+build-backend = "uv_build"

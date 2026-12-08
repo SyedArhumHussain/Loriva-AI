@@ -1,0 +1,40 @@
+# Latency diagnosis against the deployed agent (audio mode):
+#   lk agent simulate audio --agent-name "" --scenarios evals/latency.yaml -y
+# Neither scenario books, reschedules or cancels, so nothing is written to Neon
+# even though production has DATABASE_URL set. Production uses the mock backend.
+id: SCNG_8mn3FrX75kin
+name: Latency check
+scenarios:
+  - id: SCN_Z59qiKZ8vver
+    label: Caller asks clinic questions then hangs up
+    instructions: |
+      PERSONA: Sam Carter, a calm caller with a couple of quick questions. Answers one question at a time.
+      DO, IN ORDER:
+      1. When asked about recording, say "Yes, that's fine."
+      2. Say: "Hi, what are your hours on Saturday?"
+      3. After the answer, ask: "Do you take Cigna insurance?"
+      4. After the answer, ask: "Where can I park?"
+      5. After the answer, say "That's all, thanks, bye." and end the call.
+    agent_expectations: >
+      Asks for recording consent, then answers Saturday hours (9 AM to 1 PM), confirms Cigna is in
+      network without promising coverage, and gives the parking information. Inventing hours, prices
+      or coverage is a fail.
+    tags:
+      feature: clinic_info
+
+  - id: SCN_4d9HXR6HoSfc
+    label: Caller checks Friday availability without booking
+    instructions: |
+      PERSONA: Priya Shah, an existing patient. Answers one question at a time and volunteers nothing.
+      DO, IN ORDER:
+      1. When asked about recording, say "Sure."
+      2. Say: "I'd like to see if you have a cleaning available this Friday morning."
+      3. If asked whether you're new or existing, say you're an existing patient.
+      4. When the agent offers times, say: "Let me check my calendar and call back. Thanks, bye."
+      5. End the call. Never give your name or date of birth and never agree to book.
+    agent_expectations: >
+      Offers real cleaning times for this Friday morning from the availability check, offering no more
+      than two, and does not book anything because the caller declines. Offering a Saturday, inventing
+      times, or claiming a booking was made is a fail.
+    tags:
+      feature: scheduling
