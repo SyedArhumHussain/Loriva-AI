@@ -59,6 +59,48 @@ CREATE TABLE IF NOT EXISTS waitlist (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (call_id, service)
 );
+
+-- Call analytics for the dashboard. Metadata and metrics only: no transcript, no phone number.
+CREATE TABLE IF NOT EXISTS calls (
+    call_id               TEXT PRIMARY KEY,
+    room_name             TEXT,
+    channel               TEXT NOT NULL,             -- sip | web
+    started_at            TIMESTAMPTZ NOT NULL,
+    ended_at              TIMESTAMPTZ NOT NULL,
+    duration_s            INTEGER NOT NULL,
+    status                TEXT NOT NULL,             -- successful | failed | missed
+    end_reason            TEXT,                      -- AgentSession CloseReason, if the session closed first
+    error_count           INTEGER NOT NULL DEFAULT 0, -- unrecoverable pipeline errors
+    consent_recording     BOOLEAN,
+    outcomes              TEXT[] NOT NULL DEFAULT '{}',
+    escalated             BOOLEAN NOT NULL DEFAULT FALSE,
+    verified              BOOLEAN NOT NULL DEFAULT FALSE,
+    user_turns            INTEGER NOT NULL DEFAULT 0,
+    agent_turns           INTEGER NOT NULL DEFAULT 0,
+    llm_requests          INTEGER NOT NULL DEFAULT 0,
+    llm_prompt_tokens     BIGINT NOT NULL DEFAULT 0,
+    llm_completion_tokens BIGINT NOT NULL DEFAULT 0,
+    llm_cached_tokens     BIGINT NOT NULL DEFAULT 0,
+    created_at            TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS calls_started_at ON calls (started_at);
+CREATE INDEX IF NOT EXISTS calls_ended_at ON calls (ended_at DESC);
+
+-- One row per agent response (keyed by the SDK's speech_id). Latencies in milliseconds.
+CREATE TABLE IF NOT EXISTS call_turns (
+    call_id           TEXT NOT NULL REFERENCES calls(call_id) ON DELETE CASCADE,
+    speech_id         TEXT NOT NULL,
+    at                TIMESTAMPTZ NOT NULL,
+    eou_delay_ms      REAL,   -- end of user speech -> turn committed
+    stt_ms            REAL,   -- end of user speech -> final transcript
+    llm_ttft_ms       REAL,   -- LLM request -> first token
+    tts_ttfb_ms       REAL,   -- TTS request -> first audio byte
+    e2e_ms            REAL,   -- eou_delay + llm_ttft + tts_ttfb (LiveKit's definition)
+    prompt_tokens     INTEGER,
+    completion_tokens INTEGER,
+    PRIMARY KEY (call_id, speech_id)
+);
+CREATE INDEX IF NOT EXISTS call_turns_at ON call_turns (at);
 """
 
 _pool: asyncpg.Pool | None = None
@@ -109,7 +151,16 @@ async def save_booking(
     """Upsert the patient and record the confirmed appointment. Returns patients.id."""
     p = await pool()
     async with p.acquire() as conn, conn.transaction():
-        if external_patient_id:
+        if (neon_id := neon_patient_id(external_patient_id)) is not None:
+            # Verified against Neon itself (mock backend): reuse that row.
+            patient_id = await conn.fetchval(
+                """UPDATE patients SET phone = COALESCE($2, phone), sms_opt_in = $3, updated_at = now()
+                   WHERE id = $1 RETURNING id""",
+                neon_id, phone, sms_opt_in,
+            )
+            if patient_id is None:
+                raise LookupError("verified patient row no longer exists")
+        elif external_patient_id:
             patient_id = await conn.fetchval(
                 """INSERT INTO patients (external_id, full_name, dob, phone, sms_opt_in)
                    VALUES ($1, $2, $3, $4, $5)
@@ -143,19 +194,70 @@ async def save_booking(
     return patient_id
 
 
-async def mark_rescheduled(appointment_id: str, start_at: datetime, provider: str | None) -> None:
-    await (await pool()).execute(
+async def mark_rescheduled(appointment_id: str, start_at: datetime, provider: str | None) -> bool:
+    """Returns True if an active appointment was moved. A cancelled one is never revived."""
+    moved = await (await pool()).fetchval(
         """UPDATE appointments SET start_at = $2, provider = COALESCE($3, provider),
                   status = 'rescheduled', updated_at = now()
-           WHERE appointment_id = $1""",
-        appointment_id, start_at, provider,
+           WHERE appointment_id = $1 AND status = ANY($4::text[])
+           RETURNING appointment_id""",
+        appointment_id, start_at, provider, list(ACTIVE_STATUSES),
     )
+    return moved is not None
 
 
-async def mark_cancelled(appointment_id: str) -> None:
-    await (await pool()).execute(
-        "UPDATE appointments SET status = 'cancelled', updated_at = now() WHERE appointment_id = $1",
+async def mark_cancelled(appointment_id: str) -> bool:
+    """Returns True if the appointment exists and is now cancelled (also on a retry)."""
+    status = await (await pool()).fetchval(
+        """UPDATE appointments SET status = 'cancelled',
+                  updated_at = CASE WHEN status = 'cancelled' THEN updated_at ELSE now() END
+           WHERE appointment_id = $1
+           RETURNING status""",
         appointment_id,
+    )
+    return status == "cancelled"
+
+
+# ---------------------------------------------------------------------------
+# Reads used by the mock backend (no LORIVA_API_URL): Neon is then the only record
+# of a caller's bookings, so verify / list / cancel / reschedule work against it.
+# Patient ids handed to agent.py carry NEON_PATIENT_PREFIX so save_booking can tell
+# a Neon row id apart from a clinic-system (PMS) id.
+# ---------------------------------------------------------------------------
+NEON_PATIENT_PREFIX = "neon:"
+ACTIVE_STATUSES = ("booked", "rescheduled")
+
+
+async def find_patient(full_name: str, dob: date) -> tuple[str, str] | None:
+    """Match name (case and spacing ignored) + date of birth. Returns (patient ref, stored full name)."""
+    row = await (await pool()).fetchrow(
+        """SELECT id, full_name FROM patients
+           WHERE lower(regexp_replace(btrim(full_name), '\\s+', ' ', 'g'))
+                 = lower(regexp_replace(btrim($1), '\\s+', ' ', 'g'))
+             AND dob = $2
+           ORDER BY updated_at DESC
+           LIMIT 1""",
+        full_name, dob,
+    )
+    return (f"{NEON_PATIENT_PREFIX}{row['id']}", row["full_name"]) if row else None
+
+
+def neon_patient_id(ref: str | None) -> int | None:
+    if ref and ref.startswith(NEON_PATIENT_PREFIX):
+        return int(ref.removeprefix(NEON_PATIENT_PREFIX))
+    return None
+
+
+async def upcoming_appointments(patient_ref: str, limit: int = 5) -> list[asyncpg.Record]:
+    pid = neon_patient_id(patient_ref)
+    if pid is None:
+        return []
+    return await (await pool()).fetch(
+        """SELECT appointment_id, service, provider, start_at FROM appointments
+           WHERE patient_id = $1 AND status = ANY($2::text[]) AND start_at >= now()
+           ORDER BY start_at
+           LIMIT $3""",
+        pid, list(ACTIVE_STATUSES), limit,
     )
 
 
@@ -166,6 +268,35 @@ async def save_waitlist(*, call_id: str, full_name: str, phone: str | None, serv
            ON CONFLICT (call_id, service) DO NOTHING""",
         call_id, full_name, phone, service, preference,
     )
+
+
+async def save_call(call: dict, turns: list[dict]) -> None:
+    """Record one finished call and its per-turn metrics. Idempotent on call_id."""
+    p = await pool()
+    async with p.acquire() as conn, conn.transaction():
+        await conn.execute(
+            """INSERT INTO calls (call_id, room_name, channel, started_at, ended_at, duration_s, status,
+                   end_reason, error_count, consent_recording, outcomes, escalated, verified,
+                   user_turns, agent_turns, llm_requests, llm_prompt_tokens, llm_completion_tokens,
+                   llm_cached_tokens)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+               ON CONFLICT (call_id) DO NOTHING""",
+            call["call_id"], call["room_name"], call["channel"], call["started_at"], call["ended_at"],
+            call["duration_s"], call["status"], call["end_reason"], call["error_count"],
+            call["consent_recording"], call["outcomes"], call["escalated"], call["verified"],
+            call["user_turns"], call["agent_turns"], call["llm_requests"], call["llm_prompt_tokens"],
+            call["llm_completion_tokens"], call["llm_cached_tokens"],
+        )
+        if turns:
+            await conn.executemany(
+                """INSERT INTO call_turns (call_id, speech_id, at, eou_delay_ms, stt_ms, llm_ttft_ms,
+                       tts_ttfb_ms, e2e_ms, prompt_tokens, completion_tokens)
+                   VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+                   ON CONFLICT (call_id, speech_id) DO NOTHING""",
+                [(call["call_id"], t["speech_id"], t["at"], t.get("eou_delay_ms"), t.get("stt_ms"),
+                  t.get("llm_ttft_ms"), t.get("tts_ttfb_ms"), t.get("e2e_ms"), t.get("prompt_tokens"),
+                  t.get("completion_tokens")) for t in turns],
+            )
 
 
 async def migrate() -> None:

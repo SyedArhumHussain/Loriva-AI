@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Overview
 
-Loriva AI: a LiveKit Agents phone receptionist ("Ava") for a dental clinic, written in Python with `livekit-agents~=1.9` (1.9.0 locked). It handles recording consent, clinic questions, scheduling (book, reschedule, cancel, waitlist), insurance questions, and escalation to staff. Dependencies are managed with `uv` on Python 3.12.
+Loriva AI: a LiveKit Agents phone receptionist ("Ava") for a dental clinic, written in Python with `livekit-agents~=1.9` (1.9.0 locked). It handles recording consent, clinic questions, scheduling (book, reschedule, cancel, waitlist), insurance questions, and escalation to staff. The staff dashboard that reads the data the agent writes is a separate app in `../frontend/`. Dependencies are managed with `uv` on Python 3.12.
 
 ## Commands
 
@@ -18,7 +18,7 @@ uv run db.py migrate                             # apply db.SCHEMA (idempotent)
 docker build -t voice-agent .
 ```
 
-There is no unit test suite, linter config, or CI (and no git commits yet). The only scenarios are in `evals/latency.yaml`, run as an audio simulation against the deployed agent: `lk agent simulate audio --agent-name "" --scenarios evals/latency.yaml -y` (it never books, so nothing is written to Neon). If you add tests, `tests/`, `test/`, `eval/` and `evals/` are already excluded from the Docker image by `.dockerignore`. `uvx ruff check .` works ad hoc; it reports two existing fixable issues in `agent.py` (import order, `asyncio.TimeoutError`).
+There is no unit test suite, Python linter config, or CI (the dashboard frontend has `npm run lint` (oxlint), and its `npm run build` type-checks with `tsc -b`). The only scenarios are in `evals/latency.yaml`, run as an audio simulation against the deployed agent: `lk agent simulate audio --agent-name "" --scenarios evals/latency.yaml -y` (it never books, so it creates no patient or appointment rows; an agent version with the analytics code still writes `calls` / `call_turns` rows). If you add tests, `tests/`, `test/`, `eval/` and `evals/` are already excluded from the Docker image by `.dockerignore`. `uvx ruff check .` works ad hoc; it reports two existing fixable issues in `agent.py` (import order, `asyncio.TimeoutError`).
 
 ### Driving the agent with `lk agent debugger`
 
@@ -38,11 +38,12 @@ Text mode skips STT/TTS and has no caller ID, so it exercises the no-caller-ID p
 
 ### Environment
 
-`agent.py` loads `.env.local` first, then `.env`. Neither overrides an existing variable, so `.env.local` wins. It needs `LIVEKIT_URL`, `LIVEKIT_API_KEY` and `LIVEKIT_API_SECRET`. Optional variables that switch features on:
+`agent.py` loads `.env.local` first, then `.env`. Neither overrides an existing variable, so `.env.local` wins. It needs `LIVEKIT_URL`, `LIVEKIT_API_KEY` and `LIVEKIT_API_SECRET`, plus `DEEPGRAM_API_KEY`, `CARTESIA_API_KEY` and `OPENAI_API_KEY`: those plugins raise at construction when the key is missing, so every call fails before any fallback can help. Optional variables that switch features on:
 
-- `LORIVA_API_URL` / `LORIVA_API_KEY`: the clinic backend (PMS/EHR gateway). **If `LORIVA_API_URL` is unset, every backend call goes to `_mock_backend()` in `agent.py`**, so local runs use the mock by default.
+- `LORIVA_API_URL` / `LORIVA_API_KEY`: the clinic backend (PMS/EHR gateway). **If `LORIVA_API_URL` is unset, every backend call goes to `_mock_backend()` in `agent.py`**, so local runs use the mock by default. When `DATABASE_URL` is also set, the mock's verify / list / cancel / reschedule go to Neon through `_neon_backend()`: verification matches `patients` on name (case and spacing ignored) + DOB, the verified patient id is `neon:<patients.id>` (`save_booking` reuses that row), listing returns that patient's future `booked`/`rescheduled` rows, and cancel/reschedule answer `confirmed` only if the row was actually updated. Availability and booking stay fake, and the Neon reschedule parses the new time out of the mock slot id (`S-YYYY-MM-DD-HH:MM`), so keep that format. Without `DATABASE_URL` the mock returns the old fixed data (`P-1001`, `A-77F2`).
 - `STAFF_TRANSFER_NUMBER`: turns on live SIP transfer in `transfer_to_staff`. If it is missing, the clinic is closed (`is_open_now()`), the call isn't SIP, or the transfer fails, the tool creates a callback ticket instead.
 - `DATABASE_URL` (pooled) / `DATABASE_URL_UNPOOLED` (direct): Neon Postgres, written by `neon deploy` / `neon env pull`. If `DATABASE_URL` is unset, `db.enabled()` is false and nothing is persisted.
+- `ZAPIER_SMS_WEBHOOK_URL` (+ `ZAPIER_SMS_SHARED_SECRET`): appointment text confirmations, in `notify.py`. After a confirmed booking with `sms_confirmation_ok`, `SchedulingAgent._queue_confirmation_text()` normalizes the number to E.164 and POSTs one JSON event (`to`, `message`, `doctor`, `appointment_start`, `confirmation_code`, `event_id`, `auth`) to the Zapier Catch Hook, off the voice path, with 3 tries on network/429/5xx. The Zap filters on `auth` and sends `message` to `to`. In-flight texts are awaited in `on_shutdown` (`notify.drain`). Texts are skipped while the backend is the mock unless `SMS_ALLOW_MOCK_BACKEND=true`; when neither the mock nor Zapier would send one, scheduling doesn't ask for text consent. Numbers given without a country code use `SMS_DEFAULT_COUNTRY_CODE` (default `1`). Logs mask the number (`***1234`).
 - `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_ENDPOINT_URL_S3`, `AWS_REGION`: Neon Object Storage. Recordings go to the `recordings` bucket. The `RECORDING_S3_BUCKET/ENDPOINT/REGION/ACCESS_KEY/SECRET` variables override this with any other S3 bucket.
 
 ### Neon (Postgres + Object Storage)
@@ -53,34 +54,41 @@ Text mode skips STT/TTS and has no caller ID, so it exercises the no-caller-ID p
 neon deploy              # apply neon.ts and pull env vars into .env
 ```
 
-`db.py` holds the schema (`patients`, `appointments`, `waitlist`) and an `asyncpg` pool created lazily in each worker process:
+`db.py` holds the schema (`patients`, `appointments`, `waitlist`, plus `calls` / `call_turns` for dashboard analytics) and an `asyncpg` pool created lazily in each worker process:
 
 - The pool uses `statement_cache_size=0` because `DATABASE_URL` goes through PgBouncer in transaction mode.
 - `migrate` uses the direct URL. If `DATABASE_URL_UNPOOLED` is unset, it removes `-pooler` from `DATABASE_URL` to get it.
 - All writes use `ON CONFLICT` so a retried tool call doesn't create duplicate rows.
-- `agent.py` calls `db.*` only after the backend confirms an action, and always through `bg(quiet(...))`. A database failure is logged and never breaks the call.
+- `agent.py` writes bookings, changes and waitlist rows only after the backend confirms, through `bg(quiet(...))`, so a database failure is logged and never breaks the call. The exception is `_neon_backend()` (mock backend + `DATABASE_URL`), which awaits `db.*` on the voice path; a failure there becomes a `ToolError`.
 - `db.close()` exists, but `agent.py` never calls it, so the pool is not closed when a worker shuts down. If you add shutdown handling, register it on the worker, not in the per-call `on_shutdown`: the pool is shared by every call in the process.
+
+### Dashboard (`../frontend/`)
+
+The staff dashboard lives outside this folder, in `../frontend/` (see its `CLAUDE.md`). It imports this folder's `db.py`, reads this folder's `.env.local` / `.env`, and installs its Python packages from the `dashboard` group in `pyproject.toml`, so changing the schema, `db.pool()` or those variables affects it too. `agent.py` writes the `calls` / `call_turns` rows it reads.
+
+To test against a real room without touching production dispatch, the local agent needs an agent name so it can be dispatched explicitly. Nothing reads `LIVEKIT_AGENT_NAME` today: `@server.rtc_session()` in `agent.py` takes no `agent_name`, so you would have to add one first (for example from an env var that defaults to unset, so production keeps automatic dispatch). Production has no agent name, so it also joins any room you create (it wakes from scale-to-zero ~25 s later and greets again). `lk agent debugger stop` kills the worker without running shutdown callbacks, so it never writes a `calls` row.
 
 ### Deploying to LiveKit Cloud
 
 `livekit.toml` already links this directory to an existing Cloud agent, so use `deploy`, not `create`. LiveKit Cloud builds the image remotely from the `Dockerfile`. **`lk agent deploy` fails with "package @livekit/agents not found"** because it sees the Neon CLI's `package.json` and assumes a Node project. Move `package.json` and `package-lock.json` aside while deploying, then restore them.
 
-Version `LMiLZnQpamvG` (deployed 2026-12-02 ~22:05 UTC) matches `agent.py` as of that date: Gemma primary, calendar, shared `verify_patient`, multimodal `TurnDetector`, consent endpointing cap. Earlier versions are `kuGo5zeyzxNs` (detector without the cap), `DBeXGqvZf9sf` (text detector) and `iWmKoDivKcnW` (2026-11-28). Check `lk agent versions` before assuming production matches the code. It scales to zero when idle ("Sleeping"), so `lk agent logs` fails until a call wakes it.
+As of 2026-12-20 production still runs `LMiLZnQpamvG` (deployed 2026-12-02 ~22:05 UTC), which **predates** the Zapier texts, the Neon-backed mock (`_neon_backend()`) and the dashboard call analytics. It has: Gemma primary, calendar, shared `verify_patient`, multimodal `TurnDetector`, consent endpointing cap. The only other version still listed is `kuGo5zeyzxNs` (detector without the cap). Check `lk agent versions` before assuming production matches the code. It scales to zero when idle ("Sleeping"), so `lk agent logs` fails until a call wakes it.
 
-As of 2026-12-02, Cloud secrets hold the three provider keys, `DATABASE_URL` / `DATABASE_URL_UNPOOLED` and the `AWS_*` storage variables, but **not** `LORIVA_API_URL` or `STAFF_TRANSFER_NUMBER`. Production calls therefore use the mock backend (fake bookings that are still written to Neon) and never live-transfer. Check with `lk agent secrets`.
+As of 2026-12-20, Cloud secrets hold the three provider keys, `DATABASE_URL` / `DATABASE_URL_UNPOOLED` and the `AWS_*` storage variables, but **not** `LORIVA_API_URL`, `STAFF_TRANSFER_NUMBER` or any `ZAPIER_SMS_*`. Production calls therefore use the mock backend (fake bookings that are still written to Neon), never live-transfer and never text. Check with `lk agent secrets`.
 
 ```bash
+export LIVEKIT_LEGACY_AUTH=1   # required here, see below
 lk agent deploy | lk agent status | lk agent logs | lk agent rollback
 lk agent update-secrets      # push Neon / backend env vars; the image never contains .env
 ```
 
-`lk` authenticates with the key stored in `~/.livekit/cli-config.yaml`, not the one in `.env`. If `lk agent …` returns `401 Unauthorized`, that stored key was probably revoked: re-add the project (`lk project add … --default`) or run `lk cloud auth`. The owner is also signed in with the beta `lk cloud auth --user-auth`, so `--user-auth` works on `status` and `project list`. Both `lk cloud auth` forms need an interactive terminal and fail from Claude's shell.
+**`lk` 3.x uses the signed-in user by default, not an API key.** The default user on this machine belongs to a different LiveKit account, so a plain `lk agent …` fails with "livekit.toml … names a project that isn't one of …'s". Pass `--legacy-auth` (or set `LIVEKIT_LEGACY_AUTH=1`, as above) to use the `loriva-ai` API key saved in `~/.livekit/cli-config.yaml`; `livekit.toml` then selects the project. Don't fix it by changing the default user or project: other projects use them. `lk agent debugger` is separate and takes its key from `.env`. A `401 Unauthorized` with `--legacy-auth` probably means the saved key was revoked; re-adding it or running `lk cloud auth` needs the owner's interactive terminal.
 
 ## Architecture
 
-All agent code is in `agent.py`, in numbered sections (1 clinic config … 11 server/session). `src/voice_agent/` and the `voice-agent` script in `pyproject.toml` are leftover `uv init` scaffolding. `CLAUDE.previous.md` describes a different version of `agent.py` (gpt-6-luna, `_caller_named_a_day`, Cloud observability spans) that is **not** the current code; don't treat it as current. (`TurnHandlingOptions` does appear in both, but the current code uses it differently.) The empty files `1` and `patient_id=1` are shell-redirect accidents, and `KMS/logs/` is an empty directory nothing references.
+The agent is `agent.py`, in numbered sections (1 clinic config … 11 server/session), plus `db.py` (Neon) and `notify.py` (SMS webhook). `src/voice_agent/` and the `voice-agent` script in `pyproject.toml` are leftover `uv init` scaffolding. Keep `src/voice_agent/` unless you also remove the build settings from `pyproject.toml`: the package build fails without it.
 
-**Call flow (agent handoffs):** `ReceptionAgent.on_enter` awaits the `RecordingConsent` `AgentTask[bool]`. It then logs a consent audit event and starts egress recording only if the caller agreed. If the caller has said nothing but the consent answer (one user message in `session.history`), it speaks a fixed line with `session.say()`, which saves an LLM round trip; otherwise `generate_reply` picks up the request they already made. The `to_scheduling` / `to_insurance` / `to_reception` tools hand off by returning a new `Agent`. All agents subclass `LorivaAgent`, which provides:
+**Call flow (agent handoffs):** `ReceptionAgent.on_enter` awaits the `RecordingConsent` `AgentTask[bool]`. It then logs a consent audit event and starts egress recording only if the caller agreed. If the caller's last message is four words or fewer (treated as only the consent answer), it speaks a fixed line with `session.say()`, which saves an LLM round trip; otherwise `generate_reply` picks up the request they already made. The `to_scheduling` / `to_insurance` / `to_reception` tools hand off by returning a new `Agent`. All agents subclass `LorivaAgent`, which provides:
 
 - the shared `transfer_to_staff` and `end_call` tools;
 - `carry_ctx()`, which passes the last 16 chat items without instructions;
@@ -88,7 +96,7 @@ All agent code is in `agent.py`, in numbered sections (1 clinic config … 11 se
 
 When reception is re-entered, `consent_recording is not None` skips the consent step.
 
-**Prompts:** each agent's instructions are `build_instructions(ROLE)`: `PERSONA` (speaking style, truth, safety, privacy and escalation rules), then a role block, then `clinic_facts()`, then `today_line()`. The static text comes first for provider prompt caching, and the dynamic part comes last: the open/closed line plus a 15-day `CALENDAR` of ISO dates with weekday and CLOSED markers, in clinic time (America/New_York, not the developer's local time). The calendar exists because Gemma booked "Friday" as a Saturday when left to work dates out itself; keep it. `check_availability` also refuses days with no `CLINIC["hours"]`. `CLINIC` is sample data and the only facts Ava may state. The TODO is to load it per clinic by dialed number. `SchedulingAgent.__init__` swaps `SCHEDULING_PHONE_STEP` for `SCHEDULING_NO_CALLER_ID_STEP` when the room has no SIP caller (web, console), because `book_appointment` raises `ToolError` without a phone number; keep the two constants in sync with the role text.
+**Prompts:** each agent's instructions are `build_instructions(ROLE)`: `PERSONA` (speaking style, truth, safety, privacy and escalation rules), then a role block, then `clinic_facts()`, then `today_line()`. The static text comes first for provider prompt caching, and the dynamic part comes last: the open/closed line plus a 15-day `CALENDAR` of ISO dates with weekday and CLOSED markers, in clinic time (America/New_York, not the developer's local time). The calendar exists because Gemma booked "Friday" as a Saturday when left to work dates out itself; keep it. `check_availability` also refuses days with no `CLINIC["hours"]`. `CLINIC` is sample data and the only facts Ava may state. The TODO is to load it per clinic by dialed number. `SchedulingAgent.__init__` swaps `SCHEDULING_PHONE_STEP` for `SCHEDULING_NO_CALLER_ID_STEP` when the room has no SIP caller (web, console), because `book_appointment` raises `ToolError` without a phone number. It swaps `SCHEDULING_SMS_STEP` for `SCHEDULING_NO_SMS_STEP` in the same way when nobody would send a text. These are `str.replace` calls on the role text, so a step reworded outside its constant silently stops being swapped.
 
 **State is owned by code, not the LLM.** `CallData` is the session `userdata` and survives handoffs:
 
@@ -116,6 +124,8 @@ Check model IDs against the LiveKit model catalog before changing them; retired 
 - `TurnDetector` is the multimodal (audio) end-of-turn model: the full `v1` on LiveKit Cloud and in `dev` mode, the local `v1-mini` under `console` / `lk agent debugger` and as a fallback. It sets endpointing to 0.3–2.5 s, and interruptions default to adaptive on Cloud.
 - It waits the full `max_delay` on one- or two-word answers, so `RecordingConsent` overrides endpointing to 0.3–1.0 s (Cloud simulation: consent answers 2.5 s → 0.6–1.0 s; other turns 0.58 s). Short answers elsewhere ("existing patient") can still take 2.5 s. A lower session `max_delay` would fix that, but it risks cutting callers off mid phone number or date of birth.
 - It replaced the deprecated text `MultilingualModel`, which held one turn of a 2026-12-02 dashboard session for 4.7 s. In that session STT (0.1–0.6 s), LLM (0.35–1.9 s) and TTS (0.12–0.36 s) were fine. `pyproject.toml` still installs the `turn-detector` extra, so `download-files` still bakes the old model into the image although `agent.py` no longer imports it.
+
+As of 2026-12-09 the direct Cartesia key returns HTTP 402 (payment required), so every call falls back to Inference `cartesia/sonic-3` with the same voice.
 
 Metrics still use the deprecated `metrics_collected` event and `UsageCollector` (move to `session_usage_updated` / `ChatMessage.metrics` before v2.0), and log `ttfa_s` (flagged `SLOW` above 1 s) and a `usage_summary` on shutdown.
 

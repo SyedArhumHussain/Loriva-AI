@@ -26,7 +26,7 @@ import os
 import time
 import uuid
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Annotated, Any, Literal
 from zoneinfo import ZoneInfo
 
@@ -61,6 +61,7 @@ from livekit.agents.llm import ToolError
 from livekit.plugins import cartesia, deepgram, noise_cancellation, openai, silero
 
 import db
+import notify
 
 load_dotenv(".env.local")  # written by `neon deploy` / `neon env pull`
 load_dotenv()
@@ -283,6 +284,8 @@ RECEPTION_ROLE = """ROLE: Front desk. Answer clinic questions from CLINIC FACTS 
 - Call to_scheduling and to_insurance without saying anything first: the specialist answers immediately."""
 
 SCHEDULING_PHONE_STEP = '7) phone: ask "Is the number you\'re calling from the best one?"'
+SCHEDULING_SMS_STEP = "8) ask if a text confirmation is okay"
+SCHEDULING_NO_SMS_STEP = "8) text confirmations are off: don't offer one; pass sms_confirmation_ok=false"
 SCHEDULING_NO_CALLER_ID_STEP = '7) phone: this call has no caller ID, so ask "What\'s the best phone number to reach you?"'
 
 SCHEDULING_ROLE = f"""ROLE: Scheduling.
@@ -294,7 +297,7 @@ New booking — gather in this order, skipping anything already known:
 5) check_availability — offer at most two times
 6) existing patient: verify_patient (full name and date of birth). New patient: full name and date of birth
 {SCHEDULING_PHONE_STEP}
-8) ask if a text confirmation is okay
+{SCHEDULING_SMS_STEP}
 9) book_appointment. Read back service, day, time and doctor once, plus any prep from Policies.
 If nothing fits: offer the nearest other times, another doctor, or join_waitlist.
 If the caller already named a doctor, skip 2–3 and use that doctor.
@@ -336,6 +339,8 @@ class CallData:
     outcomes: list[str] = field(default_factory=list)             # e.g. ["booked", "transferred"]
     escalated: bool = False
     away_count: int = 0
+    sms_sent: set[str] = field(default_factory=set)               # appointment ids already texted
+    sms_tasks: set[asyncio.Task] = field(default_factory=set)     # in-flight texts, drained on shutdown
 
 
 # =============================================================================
@@ -394,8 +399,50 @@ class LorivaAPI:
             logger.info("tool_latency path=%s ms=%.0f", path.split("?")[0], (time.perf_counter() - t0) * 1000)
 
 
+async def _neon_backend(method: str, path: str, body: dict) -> dict | None:
+    """With no clinic system, Neon holds the only record of bookings made on calls, so the mock
+    verifies, lists, cancels and reschedules against it. None = not handled here."""
+    if path == "/patients/verify":
+        try:
+            dob = date.fromisoformat(str(body.get("dob", "")))
+        except ValueError:
+            return {"match": False}
+        found = await db.find_patient(body.get("full_name", ""), dob)
+        if not found:
+            return {"match": False}
+        ref, stored_name = found
+        return {"match": True, "patient_id": ref, "first_name": (stored_name or "").split(" ")[0] or None}
+    if path.endswith("/appointments") and method == "GET":
+        patient_ref = path.split("/")[2]
+        return {"appointments": [
+            {"appointment_id": r["appointment_id"], "service": r["service"], "provider": r["provider"],
+             "start": r["start_at"].astimezone(TZ).replace(tzinfo=None).isoformat(timespec="seconds")}
+            for r in await db.upcoming_appointments(patient_ref)
+        ]}
+    if path.endswith("/cancel"):
+        ok = await db.mark_cancelled(path.split("/")[2])
+        return {"status": "confirmed" if ok else "not_found"}
+    if path.endswith("/reschedule"):
+        sid = str(body.get("slot_id", ""))  # mock slot ids are S-YYYY-MM-DD-HH:MM
+        try:
+            start = local_dt(f"{sid[2:12]}T{sid[13:]}:00")
+        except ValueError:
+            return {"status": "invalid_slot"}
+        ok = await db.mark_rescheduled(path.split("/")[2], start, None)
+        return {"status": "confirmed" if ok else "not_found"}
+    return None
+
+
 async def _mock_backend(method: str, path: str, body: dict) -> dict:
     await asyncio.sleep(0.05)
+    if db.enabled():
+        try:
+            data = await _neon_backend(method, path, body)
+        except Exception:
+            logger.exception("neon_backend_failed path=%s", path.split("/")[1])
+            raise ToolError("Couldn't reach the clinic system. If it fails again, transfer_to_staff.")
+        if data is not None:
+            return data
     if path == "/availability":
         times = {
             "morning": ["09:00", "10:30"], "afternoon": ["13:30", "15:45"],
@@ -680,6 +727,8 @@ class SchedulingAgent(LorivaAgent):
         role = SCHEDULING_ROLE
         if not caller_phone(get_job_context().room):  # web/console call: there is no number to confirm
             role = role.replace(SCHEDULING_PHONE_STEP, SCHEDULING_NO_CALLER_ID_STEP)
+        if API.mock and not notify.enabled(API.mock):  # nobody would send the text: don't ask for consent
+            role = role.replace(SCHEDULING_SMS_STEP, SCHEDULING_NO_SMS_STEP)
         super().__init__(instructions=build_instructions(role), chat_ctx=chat_ctx)
 
     async def on_enter(self) -> None:
@@ -762,9 +811,10 @@ class SchedulingAgent(LorivaAgent):
         }, timeout=4.0, idempotency_key=key)
         if data.get("status") != "confirmed":
             raise ToolError("The booking was not confirmed. Do not say it's booked. Offer other times or staff.")
+        appointment_id = data.get("appointment_id") or f"{ud.call_id}-{slot['slot_id']}"
         if db.enabled():  # persist patient + appointment to Neon off the voice path
             bg(quiet(db.save_booking(
-                appointment_id=data.get("appointment_id") or f"{ud.call_id}-{slot['slot_id']}",
+                appointment_id=appointment_id,
                 call_id=ud.call_id,
                 service=service,
                 provider=slot.get("provider"),
@@ -776,11 +826,49 @@ class SchedulingAgent(LorivaAgent):
                 phone=phone,
                 sms_opt_in=sms_confirmation_ok,
             )))
+        text = ""
+        if sms_confirmation_ok:
+            text = self._queue_confirmation_text(
+                ud, appointment_id=appointment_id, phone=phone, slot=slot,
+                confirmation_code=data.get("confirmation_code"),
+                first_name=(full_name.split()[0] if new_patient and full_name else ud.patient_first_name),
+            )
         ud.offered_slots.clear()
         ud.outcomes.append("booked")
-        text = " A text confirmation is on its way." if sms_confirmation_ok else ""
         return (f"BOOKED: {service}, {speakable(slot['start'])} with {slot.get('provider')}. "
                 f"Confirmation code {data.get('confirmation_code')} (share only if asked).{text}")
+
+    def _queue_confirmation_text(
+        self, ud: CallData, *, appointment_id: str, phone: str, slot: dict,
+        confirmation_code: str | None, first_name: str | None,
+    ) -> str:
+        """Queue the Zapier SMS off the voice path. Returns the note for the LLM (what it may promise)."""
+        if not notify.enabled(API.mock):
+            # A real backend may text on its own from sms_opt_in; with neither, promise nothing.
+            return "" if not API.mock else " Text confirmations aren't available: don't promise a text."
+        to = notify.to_e164(phone)
+        if not to:
+            logger.warning("sms skipped: phone not textable call_id=%s", ud.call_id)
+            return (" The number given can't receive texts, so no text will be sent. Tell the caller "
+                    "and offer to use a mobile number next time; the booking itself is fine.")
+        if appointment_id in ud.sms_sent:
+            return " A text confirmation is on its way."
+        ud.sms_sent.add(appointment_id)
+        when = speakable(slot["start"])
+        payload = notify.build_payload(
+            appointment_id=appointment_id, to=to, clinic_name=CLINIC["name"], doctor=slot.get("provider"),
+            start=local_dt(slot["start"]), when=when, confirmation_code=confirmation_code, call_id=ud.call_id,
+            message=notify.build_message(
+                clinic_name=CLINIC["name"], clinic_phone=CLINIC["phone"], clinic_address=CLINIC["address"],
+                when=when, doctor=slot.get("provider"), confirmation_code=confirmation_code,
+                first_name=first_name,
+            ),
+        )
+        task = asyncio.create_task(notify.post_webhook(payload))
+        ud.sms_tasks.add(task)
+        task.add_done_callback(ud.sms_tasks.discard)
+        ud.outcomes.append("sms_queued")
+        return " A text confirmation is on its way."
 
     @function_tool()
     async def list_appointments(self, context: RunContext[CallData]) -> dict:
@@ -947,6 +1035,9 @@ async def entrypoint(ctx: JobContext):
     usage_collector = metrics.UsageCollector()
     last_eou_metrics: metrics.EOUMetrics | None = None
     userdata = CallData()
+    # Dashboard analytics: per-turn metrics keyed by speech_id, written to Neon after the call ends.
+    turns: dict[str, dict] = {}
+    stats = {"llm_requests": 0, "user_turns": 0, "errors": 0, "end_reason": None, "closed_at": None, "channel": "web"}
 
     llm_fb = llm.FallbackAdapter([
         # Latency-tuned open-weight model on LiveKit Inference (billed from Inference credits).
@@ -997,6 +1088,40 @@ async def entrypoint(ctx: JobContext):
             last_eou_metrics = ev.metrics
         metrics.log_metrics(ev.metrics)
         usage_collector.collect(ev.metrics)
+        _record_turn_metric(ev.metrics)
+
+    def _record_turn_metric(m) -> None:
+        if m.type == "llm_metrics":
+            stats["llm_requests"] += 1
+        sid = getattr(m, "speech_id", None)
+        if not sid or m.type not in ("llm_metrics", "tts_metrics", "eou_metrics"):
+            return
+        t = turns.setdefault(sid, {"speech_id": sid, "at": datetime.fromtimestamp(m.timestamp, UTC)})
+        if m.type == "eou_metrics":
+            t["eou_delay_ms"] = m.end_of_utterance_delay * 1000
+            t["stt_ms"] = m.transcription_delay * 1000
+        elif m.type == "llm_metrics" and not m.cancelled and "llm_ttft_ms" not in t:
+            t["llm_ttft_ms"] = m.ttft * 1000 if m.ttft >= 0 else None
+        elif m.type == "tts_metrics" and not m.cancelled and "tts_ttfb_ms" not in t:
+            t["tts_ttfb_ms"] = m.ttfb * 1000 if m.ttfb >= 0 else None
+        if m.type == "llm_metrics":  # a turn may make several LLM requests (tool calls)
+            t["prompt_tokens"] = t.get("prompt_tokens", 0) + m.prompt_tokens
+            t["completion_tokens"] = t.get("completion_tokens", 0) + m.completion_tokens
+
+    @session.on("error")
+    def _on_error(ev):
+        if not getattr(ev.error, "recoverable", True):
+            stats["errors"] += 1
+
+    @session.on("conversation_item_added")
+    def _on_item_added(ev):
+        if getattr(ev.item, "role", None) == "user":
+            stats["user_turns"] += 1
+
+    @session.on("close")
+    def _on_close(ev):
+        stats["end_reason"] = ev.reason.value if hasattr(ev.reason, "value") else str(ev.reason)
+        stats["closed_at"] = ev.created_at  # the call ends here, even if the room lingers
 
     @session.on("agent_state_changed")
     def _on_agent_state_changed(ev: AgentStateChangedEvent):
@@ -1020,6 +1145,7 @@ async def entrypoint(ctx: JobContext):
                 bg(_goodbye())
 
     async def on_shutdown():
+        await notify.drain(userdata.sms_tasks)  # a text queued just before hang-up still goes out
         logger.info("usage_summary %s", usage_collector.get_summary())
         # Metadata only — no transcript / PHI in logs.
         await quiet(API.call("POST", "/calls/summary", {
@@ -1027,6 +1153,37 @@ async def entrypoint(ctx: JobContext):
             "consent_recording": userdata.consent_recording, "outcomes": userdata.outcomes,
             "escalated": userdata.escalated, "verified": userdata.verified,
         }))
+        if db.enabled():
+            await quiet(_save_call_analytics())
+
+    async def _save_call_analytics():
+        usage = usage_collector.get_summary()
+        rows = []
+        for t in turns.values():
+            parts = (t.get("eou_delay_ms"), t.get("llm_ttft_ms"), t.get("tts_ttfb_ms"))
+            t["e2e_ms"] = sum(parts) if all(p is not None for p in parts) else None
+            rows.append(t)
+        agent_turns = sum(1 for t in rows if t.get("tts_ttfb_ms") is not None)
+        if stats["end_reason"] == "error" or stats["errors"]:
+            status = "failed"
+        elif stats["user_turns"] == 0:
+            status = "missed"  # caller left before ever finishing a turn
+        else:
+            status = "successful"
+        ended = stats["closed_at"] or time.time()
+        await db.save_call({
+            "call_id": userdata.call_id, "room_name": ctx.room.name, "channel": stats["channel"],
+            "started_at": datetime.fromtimestamp(userdata.started_at, UTC),
+            "ended_at": datetime.fromtimestamp(ended, UTC),
+            "duration_s": round(ended - userdata.started_at), "status": status,
+            "end_reason": stats["end_reason"], "error_count": stats["errors"],
+            "consent_recording": userdata.consent_recording, "outcomes": list(userdata.outcomes),
+            "escalated": userdata.escalated, "verified": userdata.verified,
+            "user_turns": stats["user_turns"], "agent_turns": agent_turns,
+            "llm_requests": stats["llm_requests"], "llm_prompt_tokens": usage.llm_prompt_tokens,
+            "llm_completion_tokens": usage.llm_completion_tokens,
+            "llm_cached_tokens": usage.llm_prompt_cached_tokens,
+        }, rows)
 
     ctx.add_shutdown_callback(on_shutdown)
 
@@ -1039,6 +1196,8 @@ async def entrypoint(ctx: JobContext):
             ),
         ),
     )
+    if sip_caller(ctx.room):
+        stats["channel"] = "sip"
 
 
 if __name__ == "__main__":
