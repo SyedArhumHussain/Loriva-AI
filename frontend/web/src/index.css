@@ -1,0 +1,79 @@
+@import "@fontsource-variable/inter";
+@import "tailwindcss";
+
+/* Design tokens, taken from the reference dashboard: light grey canvas, white cards with a hairline
+   border, near-black ink, one orange accent, blue/violet chart series, soft green/red delta chips. */
+@theme {
+  --font-sans: "Inter Variable", ui-sans-serif, system-ui, sans-serif;
+
+  --color-canvas: #f3f3f4;
+  --color-surface: #ffffff;
+  --color-well: #ebebed;
+  --color-line: #e8e8eb;
+  --color-ink: #17171a;
+  --color-ink-2: #5d5d66;
+  --color-ink-3: #8b8b94;
+
+  --color-brand: #ff4d1f;
+  --color-brand-soft: #fff0eb;
+
+  /* Chart series (validated: all-pairs CVD ΔE ≥ 10.4, normal-vision ΔE ≥ 16.5, ≥ 3:1 on white) */
+  --color-s1: #2e90e5;
+  --color-s1-soft: #dcecfb;
+  --color-s2: #ff4d1f;
+  --color-s3: #6a4ce2;
+  --color-s3-soft: #ebe6fd;
+
+  /* Status (badges only, always with icon + label) */
+  --color-good: #12803a;
+  --color-good-soft: #e5f5ea;
+  --color-bad: #d33434;
+  --color-bad-soft: #fdebeb;
+  --color-warn: #a35f00;
+  --color-warn-soft: #fff3dc;
+
+  --radius-card: 18px;
+  --shadow-card: 0 1px 2px rgb(23 23 26 / 0.04);
+  --shadow-pill: 0 1px 2px rgb(23 23 26 / 0.08), 0 0 0 1px rgb(23 23 26 / 0.04);
+}
+
+html {
+  background: var(--color-canvas);
+  color: var(--color-ink);
+  font-feature-settings: "cv11", "ss01";
+  -webkit-font-smoothing: antialiased;
+}
+
+body {
+  min-width: 320px;
+}
+
+/* Diagonal hatch used behind funnel columns, as in the reference */
+.hatch {
+  background-image: repeating-linear-gradient(135deg, #e9e9ec 0 1px, transparent 1px 7px);
+}
+
+@keyframes shimmer {
+  0% { background-position: -400px 0; }
+  100% { background-position: 400px 0; }
+}
+.skeleton {
+  background: linear-gradient(90deg, #efeff1 0, #f7f7f8 40px, #efeff1 80px) #efeff1;
+  background-size: 800px 100%;
+  animation: shimmer 1.4s linear infinite;
+  border-radius: 8px;
+}
+
+@keyframes fade-up {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: none; }
+}
+.fade-up { animation: fade-up 0.25s ease-out both; }
+
+@media (prefers-reduced-motion: reduce) {
+  .skeleton, .fade-up { animation: none; }
+}
+
+@media (forced-colors: active) {
+  .hatch { background-image: none; }
+}

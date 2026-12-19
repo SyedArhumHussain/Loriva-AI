@@ -1,19 +1,13 @@
-# Python-generated files
-__pycache__/
-*.py[oc]
-build/
-dist/
-wheels/
-*.egg-info
-
-# Virtual environments
-.venv
-.neon
-node_modules/
-
-# Secrets (LiveKit, Neon DB + storage credentials)
+# Keys and local settings
 .env
 .env.*
+settings.local.json
 
-# Neon CLI tooling
+# Generated
+__pycache__/
+*.py[oc]
+.venv/
+.ruff_cache/
 node_modules/
+dist/
+.neon
