@@ -123,3 +123,59 @@ export interface AppointmentsResponse {
   waitlist: WaitlistEntry[]
   waitlist_total: number
 }
+
+/** /api/overview: today's calls sent to staff (viewer's local day) and the latest calls. */
+export interface OverviewCall {
+  call_id: string
+  channel: 'sip' | 'web'
+  status: 'successful' | 'failed' | 'missed'
+  duration_s: number
+  ended_at: string
+  outcomes: string[]
+  escalated: boolean
+  service: string | null
+  /** null when no appointment was booked on the call, so new vs existing is unknown */
+  new_patient: boolean | null
+  /** masked, e.g. "•••• 0142"; null when the call has no linked patient */
+  phone: string | null
+}
+export interface Overview {
+  as_of: string
+  today: { calls: number; escalated: number }
+  recent: OverviewCall[]
+}
+
+/** /api/doctors: every provider in the appointments table, with the patients booked with them. */
+export interface DoctorAppointment {
+  id: string
+  patient_id: number
+  patient: string
+  /** masked, e.g. "•••• 0142" */
+  phone: string
+  new_patient: boolean
+  service: string
+  start_at: string
+  status: AppointmentStatus
+  confirmation_code: string | null
+  booked_at: string
+}
+export interface Doctor {
+  name: string
+  /** from agent.py's CLINIC config when the name matches; null otherwise */
+  specialty: string | null
+  patients: number
+  appointments: number
+  upcoming: number
+  today: number
+  booked_30d: number
+  cancelled: number
+  next_at: string | null
+  rows: DoctorAppointment[]
+}
+export interface DoctorsResponse {
+  as_of: string
+  total_patients: number
+  total_appointments: number
+  without_provider: number
+  doctors: Doctor[]
+}

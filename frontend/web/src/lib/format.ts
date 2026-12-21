@@ -37,3 +37,14 @@ export function pctChange(cur: number | null | undefined, prev: number | null | 
 }
 
 export const shortId = (id: string) => id.replace(/^RM_/, '').slice(0, 8)
+
+/** "Today", "Tomorrow" or a short date (with the year only when it is not this year). */
+export function dayLabel(iso: string): string {
+  const d = new Date(iso)
+  const today = new Date()
+  const tomorrow = new Date(today)
+  tomorrow.setDate(today.getDate() + 1)
+  if (d.toDateString() === today.toDateString()) return 'Today'
+  if (d.toDateString() === tomorrow.toDateString()) return 'Tomorrow'
+  return d.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric', year: d.getFullYear() === today.getFullYear() ? undefined : 'numeric' })
+}

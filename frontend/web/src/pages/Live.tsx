@@ -1,23 +1,15 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
-  Bot, CheckCircle2, CircleAlert, Globe, Headphones, Loader2, PhoneCall, PhoneIncoming, PhoneOff, Radio, UserRound, XCircle,
+  Bot, CheckCircle2, CircleAlert, Globe, Headphones, Loader2, PhoneCall, PhoneIncoming, PhoneOff, UserRound, XCircle,
 } from 'lucide-react'
-import { Badge, Card, CardHeader, EmptyState, ErrorState, KpiStrip, PageHeader, cx, type Tone } from '../components/ui'
+import { CallPerformance } from '../components/CallPerformance'
+import { Badge, Card, CardHeader, EmptyState, ErrorState, LivePill, PageHeader, cx, type Tone } from '../components/ui'
+import { useNow } from '../hooks/useNow'
 import { useLiveTranscript, type Utterance } from '../hooks/useLiveTranscript'
 import type { StreamStatus } from '../hooks/useLiveStream'
 import { api, type LiveCall, type LiveSnapshot, type RecentCall } from '../lib/api'
-import { fmtClock, fmtDateTime, fmtDuration, fmtInt, shortId } from '../lib/format'
-
-const RECENT_WINDOW_MS = 60 * 60 * 1000
-
-function useNow(intervalMs = 1000) {
-  const [now, setNow] = useState(() => Date.now())
-  useEffect(() => {
-    const t = window.setInterval(() => setNow(Date.now()), intervalMs)
-    return () => window.clearInterval(t)
-  }, [intervalMs])
-  return now
-}
+import { fmtClock, fmtDateTime, fmtDuration, shortId } from '../lib/format'
+import type { DateRange } from '../lib/range'
 
 function useRecent(liveIds: string) {
   const [recent, setRecent] = useState<RecentCall[] | null>(null)
@@ -35,7 +27,9 @@ function useRecent(liveIds: string) {
   return { recent, error }
 }
 
-export function Live({ snapshot, status }: { snapshot: LiveSnapshot | null; status: StreamStatus }) {
+export function Live({ snapshot, status, range, onRange }: {
+  snapshot: LiveSnapshot | null; status: StreamStatus; range: DateRange; onRange: (r: DateRange) => void
+}) {
   const calls = useMemo(() => snapshot?.calls ?? [], [snapshot])
   const [selected, setSelected] = useState<string | null>(null)
   const [selectedEnded, setSelectedEnded] = useState(false)
@@ -50,27 +44,16 @@ export function Live({ snapshot, status }: { snapshot: LiveSnapshot | null; stat
     if (!selected && calls.length) { setSelected(calls[0].id); setSelectedEnded(false) }
   }, [snapshot, calls, selected])
 
-  const recentCount = recent?.filter((r) => now - new Date(r.ended_at).getTime() < RECENT_WINDOW_MS).length ?? null
   const selectedCall = calls.find((c) => c.id === selected) ?? null
 
   return (
     <div className="flex flex-col gap-4">
       <PageHeader
-        title="Live Calls"
+        title="Live calls"
         subtitle="Calls in progress right now. Transcripts stream live and are never stored."
-        actions={<ConnectionPill status={status} />}
+        actions={<LivePill status={status} />}
       />
       {snapshot?.error && <ErrorState message={snapshot.error} />}
-
-      <KpiStrip
-        loading={!snapshot}
-        items={[
-          { label: 'Active Calls', value: fmtInt(calls.length), sub: <span className="text-xs text-ink-3">In progress now</span> },
-          { label: 'Incoming', value: fmtInt(calls.filter((c) => c.state === 'incoming').length), sub: <span className="text-xs text-ink-3">Ringing or waiting for the agent</span>, hint: 'SIP calls still ringing, or rooms the agent has not joined yet.' },
-          { label: 'Ongoing', value: fmtInt(calls.filter((c) => c.state === 'ongoing').length), sub: <span className="text-xs text-ink-3">Caller talking with Ava</span> },
-          { label: 'Completed (1h)', value: fmtInt(recentCount), sub: <span className="text-xs text-ink-3">Ended in the last hour</span>, hint: 'Calls that ended in the last 60 minutes, from the call log.' },
-        ]}
-      />
 
       <div className="grid gap-4 lg:grid-cols-12">
         <Card className="flex min-h-[420px] flex-col lg:col-span-5">
@@ -103,18 +86,11 @@ export function Live({ snapshot, status }: { snapshot: LiveSnapshot | null; stat
         />
       </div>
 
+      <CallPerformance range={range} onRange={onRange} live={snapshot} />
+
       <RecentTable recent={recent} error={recentError} />
     </div>
   )
-}
-
-function ConnectionPill({ status }: { status: StreamStatus }) {
-  const map = {
-    live: { tone: 'good' as Tone, label: 'Live', icon: <Radio className="size-3.5" /> },
-    connecting: { tone: 'neutral' as Tone, label: 'Connecting', icon: <Loader2 className="size-3.5 animate-spin" /> },
-    reconnecting: { tone: 'warn' as Tone, label: 'Reconnecting', icon: <Loader2 className="size-3.5 animate-spin" /> },
-  }[status]
-  return <span role="status" aria-live="polite"><Badge tone={map.tone} icon={map.icon}>{map.label}</Badge></span>
 }
 
 const AGENT_STATE: Record<string, { label: string; tone: Tone }> = {
@@ -165,8 +141,8 @@ function CallRow({ call, now, selected, onSelect }: { call: LiveCall; now: numbe
   )
 }
 
-function ConversationViewer({ callId, call, ended, now, className }: {
-  callId: string | null; call: LiveCall | null; ended: boolean; now: number; className?: string
+export function ConversationViewer({ callId, call, ended, now, className, title = 'Live Conversation', footer }: {
+  callId: string | null; call: LiveCall | null; ended: boolean; now: number; className?: string; title?: string; footer?: ReactNode
 }) {
   const { lines, status, agentState, error } = useLiveTranscript(ended || call?.state === 'ending' ? null : callId)
   const [kept, setKept] = useState<Utterance[]>([])
@@ -186,7 +162,7 @@ function ConversationViewer({ callId, call, ended, now, className }: {
   return (
     <Card className={cx('flex min-h-[420px] flex-col', className)}>
       <CardHeader
-        title="Live Conversation"
+        title={title}
         hint="You join the call's room as a hidden listener: you can't be heard and no audio is played. The transcript starts from the moment you open the call."
         actions={callId && (
           isEnded
@@ -228,6 +204,7 @@ function ConversationViewer({ callId, call, ended, now, className }: {
           </div>
         </>
       )}
+      {footer}
     </Card>
   )
 }
@@ -236,7 +213,7 @@ function Bubble({ u }: { u: Utterance }) {
   const agent = u.speaker === 'agent'
   return (
     <div className={cx('fade-up flex max-w-[85%] gap-2.5', agent ? 'self-start' : 'flex-row-reverse self-end')}>
-      <span className={cx('mt-5 grid size-7 shrink-0 place-items-center rounded-full', agent ? 'bg-ink text-white' : 'bg-s1-soft text-[#1d6fb8]')} aria-hidden>
+      <span className={cx('mt-5 grid size-7 shrink-0 place-items-center rounded-full', agent ? 'bg-brand-soft text-brand' : 'bg-well text-ink-2')} aria-hidden>
         {agent ? <Bot className="size-3.5" /> : <UserRound className="size-3.5" />}
       </span>
       <div className={cx('flex flex-col gap-1', !agent && 'items-end')}>
@@ -245,7 +222,7 @@ function Bubble({ u }: { u: Utterance }) {
         </span>
         <p className={cx(
           'rounded-2xl px-3.5 py-2 text-[13px] leading-relaxed',
-          agent ? 'rounded-tl-md bg-canvas text-ink' : 'rounded-tr-md bg-ink text-white',
+          agent ? 'rounded-tl-md bg-brand text-white' : 'rounded-tr-md bg-well text-ink',
           !u.final && 'opacity-70',
         )}>
           {u.text || '…'}

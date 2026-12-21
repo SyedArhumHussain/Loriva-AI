@@ -1,5 +1,7 @@
 import type { ReactNode } from 'react'
 import { AlertTriangle, ArrowDown, ArrowUp, Info } from 'lucide-react'
+import type { StreamStatus } from '../hooks/useLiveStream'
+import { SECONDARY_BUTTON } from '../lib/styles'
 
 export function cx(...c: (string | false | null | undefined)[]) {
   return c.filter(Boolean).join(' ')
@@ -17,7 +19,7 @@ export function CardHeader({ title, hint, actions }: { title: string; hint?: str
   return (
     <header className="flex items-start justify-between gap-3 px-5 pt-4 pb-3">
       <div className="flex min-w-0 items-center gap-1.5">
-        <h2 className="truncate text-[15px] font-medium tracking-[-0.01em] text-ink">{title}</h2>
+        <h2 className="truncate text-[15px] font-semibold tracking-[-0.01em] text-ink">{title}</h2>
         {hint && <InfoTip text={hint} />}
       </div>
       {actions && <div className="flex shrink-0 items-center gap-1">{actions}</div>}
@@ -70,17 +72,17 @@ export function Delta({ value, goodWhen = 'up' }: { value: number | null; goodWh
   const good = Math.abs(value) < 0.05 ? null : (up ? goodWhen === 'up' : goodWhen === 'down')
   const Icon = up ? ArrowUp : ArrowDown
   return (
-    <span className="inline-flex items-center gap-2">
+    <span className="inline-flex min-w-0 items-center gap-2">
       <span
         className={cx(
-          'inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-xs font-medium tabular-nums',
+          'inline-flex items-center gap-0.5 rounded-full px-1.5 py-0.5 text-xs font-medium tabular-nums',
           good === null ? 'bg-well text-ink-2' : good ? 'bg-good-soft text-good' : 'bg-bad-soft text-bad',
         )}
       >
         <Icon className="size-3" strokeWidth={2.5} aria-hidden />
         {Math.abs(value).toFixed(1)}%
       </span>
-      <span className="text-xs text-ink-3">vs prev. period</span>
+      <span className="truncate text-xs text-ink-3">vs prev. period</span>
     </span>
   )
 }
@@ -90,44 +92,42 @@ export interface Kpi {
   value: ReactNode
   sub?: ReactNode
   hint?: string
+  icon?: ReactNode
 }
 
-/** The reference's KPI strip: one card, columns split by hairlines. */
+/** A row of KPI cards: icon chip and label, a large figure, then a sub-line (delta or note). */
 export function KpiStrip({ items, loading }: { items: Kpi[]; loading?: boolean }) {
   return (
-    <Card className="overflow-hidden">
-      <div className={cx('grid grid-cols-2', items.length === 4 ? 'md:grid-cols-4' : 'md:grid-cols-3 xl:grid-cols-6')}>
-        {items.map((k, i) => (
-          <div
-            key={k.label}
-            className={cx(
-              'relative flex min-w-0 flex-col gap-2 px-5 py-4',
-              i > 0 && 'before:absolute before:top-4 before:bottom-4 before:left-0 before:w-px before:bg-line',
+    <div className={cx('grid grid-cols-2 gap-3', items.length === 4 ? 'lg:grid-cols-4' : 'md:grid-cols-3 2xl:grid-cols-6')}>
+      {items.map((k) => (
+        <Card key={k.label} className="flex min-w-0 flex-col gap-3 p-4">
+          <div className="flex min-w-0 items-center gap-2.5 text-[13px] text-ink-2">
+            {k.icon && (
+              <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-brand-soft text-brand [&>svg]:size-4" aria-hidden>
+                {k.icon}
+              </span>
             )}
-          >
-            <div className="flex items-center gap-1.5 text-[13px] text-ink-2">
-              <span className="truncate">{k.label}</span>
-              {k.hint && <InfoTip text={k.hint} />}
-            </div>
-            {loading ? (
-              <>
-                <div className="skeleton h-9 w-28" />
-                <div className="skeleton h-4 w-32" />
-              </>
-            ) : (
-              <>
-                <div className="truncate text-[30px] leading-9 font-light tracking-[-0.03em] text-ink tabular-nums">{k.value}</div>
-                <div className="min-h-5">{k.sub}</div>
-              </>
-            )}
+            <span className="truncate">{k.label}</span>
+            {k.hint && <InfoTip text={k.hint} />}
           </div>
-        ))}
-      </div>
-    </Card>
+          {loading ? (
+            <div className="flex flex-col gap-2">
+              <div className="skeleton h-8 w-24" />
+              <div className="skeleton h-4 w-32" />
+            </div>
+          ) : (
+            <div className="flex min-w-0 flex-col gap-1.5">
+              <div className="truncate text-[28px] leading-8 font-semibold tracking-[-0.03em] text-ink tabular-nums">{k.value}</div>
+              <div className="flex min-h-5 min-w-0 items-center">{k.sub}</div>
+            </div>
+          )}
+        </Card>
+      ))}
+    </div>
   )
 }
 
-export type Tone = 'good' | 'bad' | 'warn' | 'neutral' | 'brand' | 'info'
+export type Tone = 'good' | 'bad' | 'warn' | 'neutral' | 'brand' | 'info' | 'ink' | 'outline'
 
 const toneClass: Record<Tone, string> = {
   good: 'bg-good-soft text-good',
@@ -135,12 +135,14 @@ const toneClass: Record<Tone, string> = {
   warn: 'bg-warn-soft text-warn',
   neutral: 'bg-well text-ink-2',
   brand: 'bg-brand-soft text-brand',
-  info: 'bg-s1-soft text-[#1d6fb8]',
+  info: 'bg-info-soft text-info',
+  ink: 'bg-ink text-white',
+  outline: 'bg-surface text-brand ring-1 ring-inset ring-brand/40',
 }
 
 export function Badge({ tone, icon, children }: { tone: Tone; icon?: ReactNode; children: ReactNode }) {
   return (
-    <span className={cx('inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-xs font-medium whitespace-nowrap', toneClass[tone])}>
+    <span className={cx('inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-medium whitespace-nowrap', toneClass[tone])}>
       {icon}
       {children}
     </span>
@@ -150,7 +152,7 @@ export function Badge({ tone, icon, children }: { tone: Tone; icon?: ReactNode; 
 export function EmptyState({ icon, title, body, action }: { icon: ReactNode; title: string; body: ReactNode; action?: ReactNode }) {
   return (
     <div className="flex flex-col items-center justify-center gap-2 px-6 py-10 text-center">
-      <div className="mb-1 grid size-11 place-items-center rounded-xl bg-well text-ink-2">{icon}</div>
+      <div className="mb-1 grid size-11 place-items-center rounded-xl bg-brand-soft text-brand">{icon}</div>
       <p className="text-sm font-medium text-ink">{title}</p>
       <div className="max-w-sm text-[13px] leading-relaxed text-ink-2">{body}</div>
       {action && <div className="mt-2">{action}</div>}
@@ -174,9 +176,9 @@ export function ErrorState({ message, onRetry }: { message: string; onRetry?: ()
 
 export function PageHeader({ title, subtitle, actions }: { title: string; subtitle?: ReactNode; actions?: ReactNode }) {
   return (
-    <div className="flex flex-wrap items-end justify-between gap-4">
-      <div>
-        <h1 className="text-[30px] leading-tight font-normal tracking-[-0.03em] text-ink sm:text-[34px]">{title}</h1>
+    <div className="mb-1 flex flex-wrap items-center justify-between gap-4 border-b border-line pb-5">
+      <div className="min-w-0">
+        <h1 className="text-[22px] leading-tight font-semibold tracking-[-0.02em] text-ink">{title}</h1>
         {subtitle && <div className="mt-1 text-[13px] text-ink-2">{subtitle}</div>}
       </div>
       {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
@@ -194,9 +196,24 @@ export function GreyButton({ children, onClick, disabled, label }: {
       disabled={disabled}
       aria-label={label}
       title={label}
-      className="inline-flex h-10 items-center gap-2 rounded-xl bg-well px-3.5 text-[13px] font-medium text-ink transition-colors hover:bg-[#e2e2e5] focus-visible:outline-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-50"
+      className={SECONDARY_BUTTON}
     >
       {children}
     </button>
+  )
+}
+
+/** White "Live" pill for page headers: the state of the shared live-calls feed. */
+export function LivePill({ status }: { status: StreamStatus }) {
+  const map = {
+    live: { dot: 'bg-brand-bright', label: 'Live' },
+    connecting: { dot: 'bg-ink-3', label: 'Connecting' },
+    reconnecting: { dot: 'bg-warn', label: 'Reconnecting' },
+  }[status]
+  return (
+    <span role="status" aria-live="polite" className="inline-flex h-9 items-center gap-2 rounded-full border border-line bg-surface px-3.5 text-[13px] font-medium text-ink shadow-[var(--shadow-card)]">
+      <span className={cx('size-2 rounded-full', map.dot, status !== 'live' && 'animate-pulse')} aria-hidden />
+      {map.label}
+    </span>
   )
 }

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { CalendarDays, Check, ChevronDown } from 'lucide-react'
 import { PRESETS, rangeLabel, todayYmd, type DateRange } from '../lib/range'
+import { SECONDARY_BUTTON } from '../lib/styles'
 import { cx } from './ui'
 
 export function RangePicker({ value, onChange }: { value: DateRange; onChange: (r: DateRange) => void }) {
@@ -31,14 +32,14 @@ export function RangePicker({ value, onChange }: { value: DateRange; onChange: (
         aria-haspopup="dialog"
         aria-expanded={open}
         onClick={() => setOpen((o) => !o)}
-        className="inline-flex h-10 items-center gap-2 rounded-xl bg-well px-3.5 text-[13px] font-medium text-ink transition-colors hover:bg-[#e2e2e5] focus-visible:outline-2 focus-visible:outline-brand"
+        className={SECONDARY_BUTTON}
       >
         <CalendarDays className="size-4" aria-hidden />
         {rangeLabel(value)}
         <ChevronDown className={cx('size-3.5 text-ink-2 transition-transform', open && 'rotate-180')} aria-hidden />
       </button>
       {open && (
-        <div role="dialog" aria-label="Date range" className="fade-up absolute right-0 z-30 mt-2 w-72 rounded-2xl border border-line bg-surface p-2 shadow-xl">
+        <div role="dialog" aria-label="Date range" className="fade-up absolute right-0 z-30 mt-2 w-72 rounded-2xl border border-line bg-surface p-2 shadow-[var(--shadow-float)]">
           <ul>
             {PRESETS.map((p) => {
               const active = value.kind === 'preset' && value.preset === p.key
@@ -75,7 +76,7 @@ export function RangePicker({ value, onChange }: { value: DateRange; onChange: (
               type="button"
               disabled={customInvalid || spanDays > 366}
               onClick={() => { onChange({ kind: 'custom', from, to }); setOpen(false) }}
-              className="mt-3 h-9 w-full rounded-lg bg-ink text-[13px] font-medium text-white hover:bg-black disabled:cursor-not-allowed disabled:opacity-40"
+              className="mt-3 h-9 w-full rounded-lg bg-brand text-[13px] font-medium text-white hover:bg-brand-strong disabled:cursor-not-allowed disabled:opacity-40"
             >
               Apply range
             </button>

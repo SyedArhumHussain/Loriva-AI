@@ -110,8 +110,8 @@ loriva-ai/
     ├── server.py                 # FastAPI backend
     └── web/                      # TypeScript/React app
         └── src/
-            ├── pages/            # Home, Live, Appointments, Payments, Login
-            ├── components/       # Charts, cards, TopNav, date picker
+            ├── pages/            # Home (Overview), Live, Appointments, Doctors, Payments, Login
+            ├── components/       # Charts, cards, Sidebar, logo, date picker
             ├── lib/api.ts        # Typed API client
             └── index.css         # Theme & styling
 ```
@@ -190,17 +190,21 @@ npm run build
 
 | Goal | File |
 | :--- | :--- |
-| Home statistics | `frontend/web/src/pages/Home.tsx` |
+| Overview (key numbers + appointment list) | `frontend/web/src/pages/Home.tsx` |
 | Live calls | `frontend/web/src/pages/Live.tsx` |
+| Call performance stats & charts (on Live calls) | `frontend/web/src/components/CallPerformance.tsx` |
 | Appointments | `frontend/web/src/pages/Appointments.tsx` |
+| Appointment list (on Overview + Appointments) | `frontend/web/src/components/AppointmentList.tsx` |
+| Doctors and their booked patients | `frontend/web/src/pages/Doctors.tsx` |
 | Payments | `frontend/web/src/pages/Payments.tsx` |
 | Authentication | `frontend/web/src/pages/Login.tsx` |
-| Navigation | `frontend/web/src/components/TopNav.tsx` |
+| Navigation (sidebar) | `frontend/web/src/components/Sidebar.tsx` |
+| Logo | `frontend/web/src/components/Logo.tsx` + `frontend/web/public/favicon.svg` |
 | Charts, cards, buttons | `frontend/web/src/components/` |
 | Colors & styling | `frontend/web/src/index.css` |
 | Page data contracts | `frontend/server.py` + `frontend/web/src/lib/api.ts` |
 
-**Adding a new page:** Create in `pages/`, register the route in `web/src/App.tsx`, and add a link in `TopNav.tsx`.
+**Adding a new page:** Create in `pages/`, register the route in `web/src/App.tsx`, and add a link in `SECTIONS` in `Sidebar.tsx`.
 
 ---
 
