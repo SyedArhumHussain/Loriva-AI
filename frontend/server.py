@@ -13,6 +13,7 @@ the agent's Docker image.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import hashlib
 import hmac
@@ -575,6 +576,164 @@ async def get_appointments(
         "appointments": [appt(r) for r in json.loads(row["rows"])],
         "waitlist": [wait(r) for r in json.loads(row["waitlist"])],
         "waitlist_total": row["waitlist_total"],
+    }
+
+
+def _check_tz(tz: str) -> None:
+    try:
+        ZoneInfo(tz)
+    except (ZoneInfoNotFoundError, ValueError):
+        raise HTTPException(400, "Unknown time zone") from None
+
+
+# --------------------------------------------------------------------------------------------
+# Overview: today's calls sent to staff, and the latest calls (for the "booking confirmed" toast)
+# --------------------------------------------------------------------------------------------
+# One statement (one Neon round trip). "Today" is the viewer's local day. A call is linked to the
+# appointment or waitlist entry made on it by call_id; reschedules and cancellations update the
+# original booking's row, so a call that only rescheduled has no linked patient.
+OVERVIEW_SQL = """
+WITH b AS (SELECT (date_trunc('day', now() AT TIME ZONE $1)) AT TIME ZONE $1 AS day_start),
+today AS (
+    SELECT count(*) AS calls, count(*) FILTER (WHERE escalated) AS escalated
+    FROM calls, b WHERE started_at >= b.day_start
+),
+recent AS (
+    SELECT c.call_id, c.channel, c.status, c.duration_s, c.ended_at, c.outcomes, c.escalated,
+           coalesce(a.service, w.service) AS service, coalesce(p.phone, w.phone) AS phone,
+           CASE WHEN a.appointment_id IS NULL THEN NULL ELSE (p.external_id IS NULL) END AS new_patient
+    FROM calls c
+    LEFT JOIN LATERAL (SELECT * FROM appointments x WHERE x.call_id = c.call_id
+                       ORDER BY x.created_at DESC LIMIT 1) a ON true
+    LEFT JOIN patients p ON p.id = a.patient_id
+    LEFT JOIN LATERAL (SELECT * FROM waitlist y WHERE y.call_id = c.call_id
+                       ORDER BY y.created_at DESC LIMIT 1) w ON true
+    ORDER BY c.ended_at DESC
+    LIMIT $2
+)
+SELECT
+    (SELECT row_to_json(today) FROM today) AS today,
+    (SELECT coalesce(json_agg(recent ORDER BY recent.ended_at DESC), '[]') FROM recent) AS recent
+"""
+
+
+@app.get("/api/overview", dependencies=[Depends(require_auth)])
+async def get_overview(tz: str = Query("UTC", max_length=64), limit: int = Query(20, ge=1, le=50)):
+    if not db.enabled():
+        raise HTTPException(503, "Database is not configured")
+    _check_tz(tz)
+    row = await (await db.pool()).fetchrow(OVERVIEW_SQL, tz, limit)
+    today = json.loads(row["today"])
+
+    def call(r: dict) -> dict:
+        return {
+            "call_id": r["call_id"], "channel": r["channel"], "status": r["status"],
+            "duration_s": r["duration_s"], "ended_at": r["ended_at"], "outcomes": r["outcomes"],
+            "escalated": r["escalated"], "service": r["service"], "new_patient": r["new_patient"],
+            "phone": mask_phone(r["phone"]) if r["phone"] else None,
+        }
+
+    return {
+        "as_of": datetime.now(UTC).isoformat(),
+        "today": {"calls": today["calls"], "escalated": today["escalated"]},
+        "recent": [call(r) for r in json.loads(row["recent"])],
+    }
+
+
+# --------------------------------------------------------------------------------------------
+# Doctors: every provider in the appointments table, with the patients booked with them
+# --------------------------------------------------------------------------------------------
+_clinic_cache: tuple[float, dict] | None = None
+
+
+def clinic_config() -> dict:
+    """CLINIC in agent.py is a plain literal. Read it with ast instead of importing agent.py, which
+    would load the whole voice pipeline into the dashboard. Re-read when the file changes."""
+    global _clinic_cache
+    path = AGENT_DIR / "agent.py"
+    try:
+        mtime = path.stat().st_mtime
+        if _clinic_cache and _clinic_cache[0] == mtime:
+            return _clinic_cache[1]
+        for node in ast.parse(path.read_text()).body:
+            target = node.target if isinstance(node, ast.AnnAssign) else (
+                node.targets[0] if isinstance(node, ast.Assign) and len(node.targets) == 1 else None)
+            if isinstance(target, ast.Name) and target.id == "CLINIC" and node.value is not None:
+                _clinic_cache = (mtime, ast.literal_eval(node.value))
+                return _clinic_cache[1]
+    except (OSError, SyntaxError, ValueError):
+        logger.exception("could not read CLINIC from agent.py")
+    return {}
+
+
+def specialty_by_doctor() -> dict[str, str]:
+    """Doctor name (lower case) -> specialty, from agent.py's CLINIC. Only a label for the cards."""
+    return {name.strip().lower(): spec
+            for spec, docs in clinic_config().get("specialties", {}).items() for name, _ in docs}
+
+
+# One statement (one Neon round trip). Doctors are grouped by provider name, trimmed and case-folded.
+# Patients' date of birth, external id and full phone number never leave this query.
+DOCTORS_SQL = """
+WITH base AS (
+    SELECT lower(btrim(a.provider)) AS doc_key, btrim(a.provider) AS provider,
+           a.appointment_id, a.service, a.start_at, a.status, a.confirmation_code, a.created_at,
+           p.id AS patient_id, p.full_name, p.phone, (p.external_id IS NULL) AS new_patient
+    FROM appointments a JOIN patients p ON p.id = a.patient_id
+    WHERE a.provider IS NOT NULL AND btrim(a.provider) <> ''
+),
+doc AS (
+    SELECT doc_key,
+           max(provider) AS name,
+           count(DISTINCT patient_id)                                                     AS patients,
+           count(*)                                                                       AS appointments,
+           count(*) FILTER (WHERE status <> 'cancelled' AND start_at >= now())            AS upcoming,
+           count(*) FILTER (WHERE status <> 'cancelled'
+                            AND (start_at AT TIME ZONE $1)::date = (now() AT TIME ZONE $1)::date) AS today,
+           count(*) FILTER (WHERE created_at >= now() - interval '30 days')               AS booked_30d,
+           count(*) FILTER (WHERE status = 'cancelled')                                   AS cancelled,
+           min(start_at) FILTER (WHERE status <> 'cancelled' AND start_at >= now())      AS next_at,
+           json_agg(json_build_object(
+               'id', appointment_id, 'patient_id', patient_id, 'patient', full_name, 'phone', phone,
+               'new_patient', new_patient, 'service', service, 'start_at', start_at, 'status', status,
+               'confirmation_code', confirmation_code, 'booked_at', created_at
+           ) ORDER BY start_at DESC) AS rows
+    FROM base GROUP BY doc_key
+)
+SELECT
+    (SELECT count(DISTINCT patient_id) FROM base) AS total_patients,
+    (SELECT count(*) FROM base) AS total_appointments,
+    (SELECT count(*) FROM appointments WHERE provider IS NULL OR btrim(provider) = '') AS without_provider,
+    (SELECT coalesce(json_agg(doc ORDER BY doc.patients DESC, doc.name), '[]') FROM doc) AS doctors
+"""
+
+
+@app.get("/api/doctors", dependencies=[Depends(require_auth)])
+async def get_doctors(tz: str = Query("UTC", max_length=64)):
+    if not db.enabled():
+        raise HTTPException(503, "Database is not configured")
+    _check_tz(tz)
+    row = await (await db.pool()).fetchrow(DOCTORS_SQL, tz)
+    specs = specialty_by_doctor()
+
+    def appt(r: dict) -> dict:
+        return {"id": r["id"], "patient_id": r["patient_id"], "patient": r["patient"] or "Unknown",
+                "phone": mask_phone(r["phone"]), "new_patient": r["new_patient"], "service": r["service"],
+                "start_at": r["start_at"], "status": r["status"], "confirmation_code": r["confirmation_code"],
+                "booked_at": r["booked_at"]}
+
+    def doctor(d: dict) -> dict:
+        return {"name": d["name"], "specialty": specs.get(d["doc_key"]), "patients": d["patients"],
+                "appointments": d["appointments"], "upcoming": d["upcoming"], "today": d["today"],
+                "booked_30d": d["booked_30d"], "cancelled": d["cancelled"], "next_at": d["next_at"],
+                "rows": [appt(r) for r in d["rows"]]}
+
+    return {
+        "as_of": datetime.now(UTC).isoformat(),
+        "total_patients": row["total_patients"],
+        "total_appointments": row["total_appointments"],
+        "without_provider": row["without_provider"],
+        "doctors": [doctor(d) for d in json.loads(row["doctors"])],
     }
 
 

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { CreditCard, PlugZap } from 'lucide-react'
+import { CircleCheck, CircleX, CreditCard, Hourglass, Landmark, PlugZap, Receipt, Wallet } from 'lucide-react'
 import { Badge, Card, CardHeader, EmptyState, ErrorState, KpiStrip, PageHeader, cx } from '../components/ui'
 import { api, type PaymentsResponse } from '../lib/api'
 
@@ -10,6 +10,15 @@ const COLUMNS = ['Transaction ID', 'Date', 'Customer / account', 'Description', 
  * There is no billing provider in this codebase yet, so the backend reports `configured: false`
  * and this page shows its structure with an honest empty state; no amounts are invented.
  */
+const PAYMENT_KPIS = [
+  { label: 'Total Revenue', icon: <Landmark /> },
+  { label: 'Current Balance', icon: <Wallet /> },
+  { label: 'Total Payments', icon: <Receipt /> },
+  { label: 'Successful', icon: <CircleCheck /> },
+  { label: 'Failed', icon: <CircleX /> },
+  { label: 'Pending', icon: <Hourglass /> },
+]
+
 export function Payments() {
   const [data, setData] = useState<PaymentsResponse | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -33,8 +42,8 @@ export function Payments() {
 
       <KpiStrip
         loading={!data && !error}
-        items={['Total Revenue', 'Current Balance', 'Total Payments', 'Successful', 'Failed', 'Pending'].map((label) => ({
-          label, value: <span className="text-ink-3">—</span>, sub: notConnected,
+        items={PAYMENT_KPIS.map(({ label, icon }) => ({
+          label, icon, value: <span className="text-ink-3">—</span>, sub: notConnected,
         }))}
       />
 

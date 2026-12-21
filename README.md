@@ -39,17 +39,21 @@ Keep the two folders side by side: the dashboard uses `db.py`, the `.env` files 
 
 | I want to change... | Go to |
 |---|---|
-| Home page (call statistics) | `frontend/web/src/pages/Home.tsx` |
+| Overview page (key numbers and the appointment list) | `frontend/web/src/pages/Home.tsx` |
+| Call performance statistics and charts (on Live calls) | `frontend/web/src/components/CallPerformance.tsx` |
 | Live calls page | `frontend/web/src/pages/Live.tsx` |
 | Appointments page | `frontend/web/src/pages/Appointments.tsx` |
+| Appointment list (on Overview and Appointments) | `frontend/web/src/components/AppointmentList.tsx` |
+| Doctors page (doctors and their booked patients, from the database) | `frontend/web/src/pages/Doctors.tsx` |
 | Payments page | `frontend/web/src/pages/Payments.tsx` |
 | Sign-in page | `frontend/web/src/pages/Login.tsx` |
-| Top menu | `frontend/web/src/components/TopNav.tsx` |
+| Side menu | `frontend/web/src/components/Sidebar.tsx` |
+| Logo | `frontend/web/src/components/Logo.tsx` and `frontend/web/public/favicon.svg` |
 | Charts, cards, buttons, date picker | `frontend/web/src/components/` |
 | Colours and styling | `frontend/web/src/index.css` |
 | The data a page receives | `frontend/server.py` and `frontend/web/src/lib/api.ts`, together |
 
-**Adding a new page:** create it in `pages/`, add its route in `web/src/App.tsx`, and add its link in `TopNav.tsx`.
+**Adding a new page:** create it in `pages/`, add its route in `web/src/App.tsx`, and add its link in `Sidebar.tsx`.
 
 ## Setup files (rarely changed)
 
